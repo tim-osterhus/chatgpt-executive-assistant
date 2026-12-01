@@ -50,6 +50,8 @@ Receipts carry the exact Call SID, carrier status, `answered_by`, end reason, tr
 
 Neither voicemail status proves that a mailbox saved the message or that a person heard it. Answering-machine detection pauses briefly at pickup and can misclassify. With the SDK transport, an `unknown` result opens the normal conversation, but the receipt keeps `answered_by: unknown` and never claims a confirmed person.
 
+Startup and tunnel failures stay `partial_or_failed` and keep their original cause. A receipt may add `failure` (a fixed reason such as `app_server_initialize_timeout` or `dns_publication_timeout`), `failure_stage`, `startup_failure` (RPC, finite limit, elapsed seconds), `tunnel` (assigned temporary hostname, phase, DNS and HTTPS diagnostics) and a short, capped, redacted tail of the app-server's stderr. The app-server allows 20 seconds for `initialize`, 22 seconds for `thread/realtime/start`, and 7 seconds for other requests. A fresh quick tunnel gets up to 120 seconds after edge registration: public DNS only suggests when to start, and the call proceeds only when the assigned host answers this call's health check over verified HTTPS (status 200, exact body, nonce-bound proof, no redirects). Older receipts simply lack these optional fields.
+
 ## Phone transports
 
 `phone_transport` in the private config selects the transport. Setup writes `sdk` for new installations. A config without the field keeps the earlier `media_streams` behavior.

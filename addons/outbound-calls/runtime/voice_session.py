@@ -4,6 +4,7 @@ import audioop
 import json
 import os
 import re
+from contextlib import asynccontextmanager
 
 from app_server import AppServer, ROOT
 from room_adapter import RoomAdapter, local_room
@@ -285,44 +286,67 @@ async def conduct(output, slot, source, target, focus, settings=None, briefing=N
         await app.until(app.closed,3)
         await adapter.peer.close()
 
-    async def cleanup():
-        tasks=[task for task in (monitor_task,disclosure_task) if task is not None]
-        for task in tasks:task.cancel()
-        await asyncio.gather(*tasks,return_exceptions=True)
-        await adapter.close()
-        await app.close()
+    failure_types = (OSError, ValueError, RuntimeError, TimeoutError)
+
+    def record_failure(exc):
+        if "failure_origin" in result:
+            return
+        result["failure_type"] = type(exc).__name__
+        result["failure_origin"] = {
+            "stage": "tunnel" if isinstance(exc, phone_call.TunnelSetupError) else app.stage,
+            "error_type": type(exc).__name__, "reason": phone_call.failure_reason(exc),
+        }
+
+    @asynccontextmanager
+    async def call_scope():
+        try:
+            yield
+        except failure_types as exc:
+            record_failure(exc)
+            raise
+        finally:
+            # Cleanup can change the app-server stage. Record its errors separately.
+            tasks = [task for task in (monitor_task, disclosure_task) if task is not None]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            for stage, close in (('adapter', adapter.close), ('app_server', app.close)):
+                try:
+                    await close()
+                except Exception as exc:
+                    result.setdefault('cleanup_errors', []).append({'stage': stage, 'type': type(exc).__name__})
 
     try:
         if use_sdk:
             import sdk_phone
-            try:
+            async with call_scope():
                 monitor_task=asyncio.create_task(request_stop())
                 await sdk_phone.run(adapter=adapter,credentials=sdk_credentials,output_dir=output,target=target,
                     on_connected=on_connected, before_dial=before_dial, stop_event=stop,
                     before_human_drain=before_human_drain,max_call_seconds=max_call_seconds,
                     voicemail_enabled=voicemail_enabled,on_voicemail=on_voicemail,ring_timeout_seconds=ringing,
                     browser_executable=(settings or {}).get('chrome_executable'))
-            finally:
-                await cleanup()
         else:
-            async with local_room(output) as (url, token):
-                try:
-                    await adapter.connect(url, token("agent"))
-                    monitor_task = asyncio.create_task(request_stop())
-                    await phone_call.run(
-                        room_url=url, room_token=token("phone"), output_dir=output, target=target,
-                        on_connected=on_connected, before_dial=before_dial, stop_event=stop,
-                        max_call_seconds=max_call_seconds,
-                        voicemail_enabled=voicemail_enabled, on_voicemail=on_voicemail,
-                        ring_timeout_seconds=ringing,
-                    )
-                finally:
-                    await cleanup()
-    except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
-        result["failure_type"] = type(exc).__name__
+            async with local_room(output) as (url, token), call_scope():
+                await adapter.connect(url, token("agent"))
+                monitor_task = asyncio.create_task(request_stop())
+                await phone_call.run(
+                    room_url=url, room_token=token("phone"), output_dir=output, target=target,
+                    on_connected=on_connected, before_dial=before_dial, stop_event=stop,
+                    max_call_seconds=max_call_seconds,
+                    voicemail_enabled=voicemail_enabled, on_voicemail=on_voicemail,
+                    ring_timeout_seconds=ringing,
+                )
+    except failure_types as exc:
+        record_failure(exc)
     finally:
         path = output / "phone-summary.json"
         phone = json.loads(path.read_text()) if path.is_file() else {}
+        if phone.get("failure"):
+            # Saved by the phone controller at the moment of failure, before cleanup ran.
+            result.setdefault("failure_origin", phone["failure"])
+        if result.get("failure_origin") and phone.get("tunnel_diagnostics"):
+            result["tunnel"] = phone["tunnel_diagnostics"]
         result.update(
             twilio_call_sid=phone.get("call_sid"), twilio_status=phone.get("twilio_status"),
             transport_status=phone.get("status"), disclosure_local_playout=disclosure_enabled and adapter.input_ready.is_set(),

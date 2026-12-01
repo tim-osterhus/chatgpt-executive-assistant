@@ -70,7 +70,7 @@ class PhonePcm extends AudioWorkletProcessor {
     if (this.rendered - this.lastClock >= 48000) {
       this.lastClock = this.rendered;
       this.port.postMessage({type: 'clock', sampleRate, contextFrame: currentFrame,
-                             rendered: this.rendered, contextTime: currentTime});
+                             rendered: this.rendered, contextTime: currentTime, renderedAtMs: Date.now()});
     }
     if (this.queued >= 3840 || this.sealed || this.barriers.length) this.primed = true;
     for (let i = 0; i < output.length; i++) {

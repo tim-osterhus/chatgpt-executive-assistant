@@ -39,7 +39,9 @@ test('remote capture downmixes to48k PCM16 chunks while speaker output stays exa
   const bad=make('capture');bad.step([[new Float32Array(128).fill(NaN)]]);assert.equal(bad.messages[0].reason,'invalid_remote_audio_sample');
 });
 test('render clock is measured from real render quanta and wrong sample rate fails',()=>{
+  const started=Date.now();
   const f=make();for(let i=0;i<750;i++)f.step();
   const clocks=f.messages.filter(m=>m.type==='clock');assert.equal(clocks.length,2);assert.ok(clocks[1].contextFrame>clocks[0].contextFrame);
+  assert.ok(clocks.every(({renderedAtMs})=>Number.isInteger(renderedAtMs)&&renderedAtMs>=started&&renderedAtMs<=Date.now()));
   assert.equal(make('outgoing',44100).messages[0].reason,'audio_context_requires_48k');
 });

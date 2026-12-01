@@ -96,6 +96,46 @@ def recorded_destination(run, request, config):
             "source": "legacy_configured_default"}
 
 
+_TUNNEL_FIELDS = ("assigned_hostname", "phase", "failure_reason", "health_budget_seconds", "public_dns_published",
+                  "public_dns_attempts", "public_dns_wait_seconds", "public_dns_last", "health_attempts",
+                  "last_health_verdict", "last_health_error_type", "ready_via", "public_ready_seconds",
+                  "registered_elapsed_seconds", "connection_registered", "process_exited_before_registration")
+_FAILURE_FIELDS = ("stage", "error_type", "rpc", "timeout_seconds", "elapsed_seconds", "code")
+_FAILURE_REASON = re.compile(r"[a-z][a-z0-9_]{2,63}")
+_FAILURE_TYPE = re.compile(r"[A-Z][A-Za-z0-9]{0,54}(?:Error|Exception)")
+
+
+def failure_details(result):
+    """Startup/tunnel failure facts for the receipt. Only scalar, already-redacted fields; absent for older results."""
+    scalar = lambda value: isinstance(value, (str, int, float, bool)) or value is None
+    origin = result.get("failure_origin")
+    origin = origin if isinstance(origin, dict) else {}
+    details = {}
+    if origin:
+        details["failure_stage"] = origin.get("stage") if scalar(origin.get("stage")) else None
+    startup = result.get("app_server_failure")
+    if isinstance(startup, dict):
+        details["startup_failure"] = {k: startup[k] for k in _FAILURE_FIELDS if k in startup and scalar(startup[k])}
+        category = startup.get("category")
+        if isinstance(category, str) and _FAILURE_REASON.fullmatch(category):
+            details["startup_failure"]["category"] = category
+    tunnel = result.get("tunnel")
+    if isinstance(tunnel, dict):
+        details["tunnel"] = {k: tunnel[k] for k in _TUNNEL_FIELDS if k in tunnel and (scalar(tunnel[k]) or (
+            isinstance(tunnel[k], dict) and all(scalar(v) for v in tunnel[k].values())))}
+    stderr = result.get("app_server_stderr")
+    if origin and isinstance(stderr, dict) and isinstance(stderr.get("tail"), list):
+        details["app_server_stderr"] = {"bytes": stderr.get("bytes"), "lines": stderr.get("lines"),
+                                        "tail": [line for line in stderr["tail"] if isinstance(line, str)]}
+    if isinstance(startup, dict) and startup.get("error_type") == "provider_error":
+        return details, "provider_realtime_error"
+    reason = origin.get("reason")
+    if isinstance(reason, str) and _FAILURE_REASON.fullmatch(reason):
+        return details, reason
+    error_type = origin.get("error_type")
+    return details, error_type if isinstance(error_type, str) and _FAILURE_TYPE.fullmatch(error_type) else None
+
+
 def receipt(run, request):
     output = run / "evidence"
     result_path = output / "result.json"
@@ -125,6 +165,7 @@ def receipt(run, request):
     if sdk_summary:
         exact_call=bool(re.fullmatch(r'CA[0-9a-fA-F]{32}',call_id or '')
                         and call_id==carrier.get('sdk_child_sid'))
+    details, origin_reason = failure_details(result)
     return {
         **request, **last4,
         "status": result["checkin_status"] if exact_call else "partial_or_failed",
@@ -133,7 +174,8 @@ def receipt(run, request):
         "duration_seconds": carrier.get("duration_seconds") if exact_call else None,
         "voice_authentication": result.get("account_type"),
         "ended_by": result.get("stop_reason"),
-        "failure": result.get("failure_type") or result.get("provider_error_category"),
+        "failure": origin_reason or result.get("failure_type") or result.get("provider_error_category"),
+        **details,
         "turns": result["transcripts"] if exact_call else [],
         "backend_profile": result.get("backend_profile"),
         "backend_turns_completed": result.get("backend_turns_completed", 0),

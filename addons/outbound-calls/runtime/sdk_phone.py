@@ -19,8 +19,8 @@ from xml.sax.saxutils import escape, quoteattr
 import aiohttp
 from aiohttp import web
 
-from phone_bridge import signature
-from phone_call import start_tunnel, wait_for_tunnel_health
+from phone_bridge import health_response, signature
+from phone_call import failure_reason, start_tunnel, stop_tunnel, wait_for_tunnel_health
 from sdk_call_state import SdkCallState, save
 from sdk_installation import browser_executable as default_browser
 from voicemail import AMD_TIMEOUT_SECONDS, PLAYABLE_MACHINE_RESULTS, SOURCE_RATE, VOICEMAIL_MAX_SECONDS
@@ -34,6 +34,10 @@ PADDING_SAMPLES = SOURCE_RATE * 2
 # 38 seconds after driver spawn, past the former single 30-second wait. Each stage keeps a bound.
 RENDERER_LAUNCH_SECONDS = 60  # driver spawn -> owned Chrome process reported
 RENDERER_READY_SECONDS = 60   # owned Chrome process -> page reports generated audio ready
+RENDERER_CLOCK_FRESH_SECONDS = 3
+# Allow the same renderer to recover while ringing or waiting for AMD before opening either audio path.
+RENDERER_CLOCK_PRE_AUDIO_SECONDS = 15
+SDK_CODEC_OBSERVATION_SECONDS = 20
 SAFE_REASON = re.compile(r'(?:sdk_|unexpected_sdk_)[a-z_]+')
 # AMD "unknown" is inconclusive (for example initial silence after pickup): it enters the interactive
 # path like "human", but the receipt keeps answered_by="unknown" and never claims a confirmed human.
@@ -105,6 +109,7 @@ class SdkPhone:
         self.started = asyncio.Event(); self.ended = asyncio.Event(); self.renderer_ready = asyncio.Event()
         self.voicemail_started = asyncio.Event()
         self.closing = False; self.failure = None; self.mode = None; self.mode_task = None
+        self.carrier_terminal = False
         self.codec = None; self.answered_by = None; self.voicemail_capture = None
         self.voicemail_submitted = False; self.output_sealed = False
         self.sent_samples = 0; self.sent_seq = 0; self.received_seq = 0; self.rendered_samples = 0
@@ -113,7 +118,7 @@ class SdkPhone:
         self.events = (self.output / 'sdk-events.jsonl').open('x')
         self.wav_in = self.wav('sdk-phone-in.wav'); self.wav_out = self.wav('sdk-agent-submitted.wav')
         self.local_drain = None
-        self.next_send = None; self.last_clock = time.monotonic()
+        self.next_send = None; self.last_clock = None; self.watchdog_started = None
         self.driver = self.driver_reader = None; self.renderer_pid = self.renderer_profile = None
         self.renderer_launched = asyncio.Event(); self.startup = None
         self.renderer_temp = self.output / 'renderer-temp'
@@ -136,9 +141,16 @@ class SdkPhone:
 
     def close_fence(self, reason):
         self.closing = True; self.output_sealed = True
-        self.journal.close_fence(reason)
+        self.journal.close_fence(self.journal.data.get('ending_reason', reason))
+
+    def end_from_carrier(self):
+        if not self.closing: self.close_fence('carrier_ended')
+        self.carrier_terminal = True
+        self.ended.set()
 
     def fail(self, reason):
+        if self.carrier_terminal:
+            return
         if self.failure is None:
             self.failure = reason; self.log('sdk_failed', reason=reason)
         self.close_fence(reason); self.ended.set(); self.progress.set()
@@ -214,8 +226,7 @@ class SdkPhone:
             status = p.get('CallStatus')
             self.log('authenticated_child_status', status=status if status in CHILD_STATUSES else 'other')
             if self.journal.data.get('child_status') in TERMINAL:
-                if not self.closing: self.close_fence('carrier_ended')
-                self.ended.set()
+                self.end_from_carrier()
         elif kind == 'amd':
             if not self.voicemail_enabled: raise web.HTTPForbidden()
             await self.bind_child(p, amd=True)
@@ -227,22 +238,32 @@ class SdkPhone:
                     if not self.closing: self.close_fence('amd_conservative_stop')
                     self.ended.set()
         elif kind in {'parent', 'action'}:
-            if p.get('CallSid') != self.journal.data['parent_sid']: raise web.HTTPForbidden()
-            if kind=='action' and p.get('DialCallSid'):
-                sid=p['DialCallSid']
-                if (not SID.fullmatch(sid) or sid==self.journal.data['parent_sid']
-                        or self.journal.data['child_sid'] not in {None,sid}):raise web.HTTPForbidden()
-                # Preserve the authenticated exact ID before a REST await can
-                # fail. Reconciliation validates the relationship before stop.
-                self.journal.update(child_sid=sid)
-                value=await self.api.call(sid)
-                if value.get('parent_call_sid')!=self.journal.data['parent_sid'] or value.get('to')!=self.target:
+            parent = self.journal.data['parent_sid']
+            if not parent or p.get('CallSid') != parent: raise web.HTTPForbidden()
+            child = p.get('DialCallSid') if kind == 'action' else None
+            if child:
+                if (not SID.fullmatch(child) or child == parent
+                        or self.journal.data['child_sid'] not in {None, child}): raise web.HTTPForbidden()
+            parent_status = p.get('CallStatus')
+            dial_status = p.get('DialCallStatus') if kind == 'action' else None
+            terminal = parent_status in TERMINAL or dial_status in TERMINAL
+            fields = {'child_sid': child} if child else {}
+            if terminal:
+                fields['parent_status'] = parent_status
+                if child and dial_status in TERMINAL and self.journal.data.get('child_status') not in TERMINAL:
+                    fields['child_status'] = dial_status
+            # Persist authenticated IDs and terminal status before yielding.
+            # Reconciliation verifies the exact child relationship before any stop.
+            if fields: self.journal.update(**fields)
+            if terminal: self.end_from_carrier()
+            if child:
+                value = await self.api.call(child)
+                if value.get('parent_call_sid') != parent or value.get('to') != self.target:
                     raise web.HTTPForbidden()
-                self.journal.update(child_status=value['status'])
-            self.journal.update(parent_status=p.get('CallStatus'))
-            if p.get('CallStatus') in TERMINAL or (kind=='action' and p.get('DialCallStatus') in TERMINAL):
-                if not self.closing: self.close_fence('carrier_ended')
-                self.ended.set()
+                if not terminal and self.journal.data.get('child_status') not in TERMINAL:
+                    self.journal.update(child_status=value['status'])
+            if not terminal and self.journal.data.get('parent_status') not in TERMINAL:
+                self.journal.update(parent_status=parent_status)
         else: raise web.HTTPNotFound()
         self.maybe_open_audio()
         if kind == 'action': return web.Response(text='<Response><Hangup/></Response>', content_type='text/xml')
@@ -251,6 +272,8 @@ class SdkPhone:
     def maybe_open_audio(self):
         if (self.closing or self.mode is not None or self.codec != 'opus'
                 or self.journal.data.get('child_status') != 'in-progress'): return
+        if self.last_clock is None or time.monotonic() - self.last_clock >= RENDERER_CLOCK_FRESH_SECONDS:
+            return
         answer = self.answered_by if self.voicemail_enabled else 'human'
         if answer in INTERACTIVE_AMD_RESULTS:
             self.mode = 'human'; self.started.set(); self.mode_task = self.task(self.on_connected())
@@ -263,7 +286,7 @@ class SdkPhone:
         app = web.Application(client_max_size=16384)
         app.router.add_post('/voice/'+self.nonce, self.voice)
         app.router.add_post('/{kind:child|amd|parent|action}/'+self.nonce, self.callback)
-        async def health(_): return web.Response(text='ready')
+        async def health(_): return health_response(self.nonce)
         app.router.add_get('/health/'+self.nonce, health)
         return app
 
@@ -315,13 +338,43 @@ class SdkPhone:
                 raise RuntimeError('sdk_renderer_format_or_generated_input_invalid')
             self.renderer_ready.set(); self.log('sdk_renderer_ready', sample_rate=48000)
         elif kind == 'codec':
+            if self.carrier_terminal or self.ended.is_set():
+                return
             codec = data.get('codec')
             if not codec: return # Missing at accept is pending, not PCMU.
             if codec != 'opus': self.fail('unsupported_sdk_codec'); return
+            if self.codec_observation_expired(time.monotonic()):
+                self.fail('sdk_codec_observation_timeout')
+                return
             self.codec = codec; self.journal.update(sdk_codec=codec); self.maybe_open_audio()
         elif kind == 'clock':
+            if self.carrier_terminal or self.ended.is_set():
+                return
             if data.get('sampleRate') != 48000: raise RuntimeError('sdk_renderer_clock_rate_invalid')
-            self.last_clock = time.monotonic()
+            rendered = data.get('rendered')
+            if type(rendered) is not int or rendered <= 0:
+                raise RuntimeError('sdk_renderer_clock_progress_invalid')
+            # The worklet reports after rendering at least one second of samples.
+            if rendered - self.rendered_samples < SOURCE_RATE:
+                return
+            # Both processes share the host wall clock. Use render age on our monotonic timeline.
+            rendered_at_ms = data.get('renderedAtMs')
+            wall_ms = time.time() * 1000
+            if (type(rendered_at_ms) is not int
+                    or not wall_ms - RENDERER_CLOCK_FRESH_SECONDS * 1000 < rendered_at_ms <= wall_ms):
+                return
+            now = time.monotonic()
+            rendered_at = now - (wall_ms - rendered_at_ms) / 1000
+            if self.last_clock is not None and rendered_at <= self.last_clock:
+                return
+            # A late tick cannot erase an expired deadline between watchdog checks.
+            if self.clock_stalled(now):
+                self.fail('sdk_renderer_clock_stalled')
+                return
+            if self.last_clock is not None and now - self.last_clock >= RENDERER_CLOCK_FRESH_SECONDS:
+                self.log('sdk_renderer_clock_recovered', gap_seconds=round(now - self.last_clock, 3))
+            self.rendered_samples, self.last_clock = rendered, rendered_at
+            self.maybe_open_audio()
         elif kind == 'drained':
             item = self.drains.get(data.get('id'))
             if item is None: raise RuntimeError('unexpected_sdk_drain_ack')
@@ -556,12 +609,24 @@ class SdkPhone:
             await asyncio.gather(self.driver_reader,return_exceptions=True)
         if self.renderer_temp.exists():shutil.rmtree(self.renderer_temp)
 
+    def clock_stalled(self, now):
+        if self.watchdog_started is None:
+            return False
+        last_progress = self.last_clock if self.last_clock is not None else self.watchdog_started
+        timeout = RENDERER_CLOCK_PRE_AUDIO_SECONDS if self.mode is None else RENDERER_CLOCK_FRESH_SECONDS
+        return now - last_progress >= timeout
+
+    def codec_observation_expired(self, now):
+        return (self.codec is None and self.watchdog_started is not None
+                and now - self.watchdog_started >= SDK_CODEC_OBSERVATION_SECONDS)
+
     async def watchdog(self):
-        connected=time.monotonic()
+        self.watchdog_started = time.monotonic()
         while not self.ended.is_set():
-            if time.monotonic()-self.last_clock>3:
+            now = time.monotonic()
+            if self.clock_stalled(now):
                 self.fail('sdk_renderer_clock_stalled');return
-            if self.codec is None and time.monotonic()-connected>20:
+            if self.codec_observation_expired(now):
                 self.fail('sdk_codec_observation_timeout');return
             await asyncio.sleep(.25)
 
@@ -593,26 +658,33 @@ async def run(*, adapter, credentials, output_dir, target, on_connected, on_voic
              'ring_timeout_seconds':ring_timeout_seconds,'voicemail_enabled':voicemail_enabled,
              'tunnel_diagnostics':{},'provider_playback_confirmed':False}
     errors=[];local_stopped=True;physical_safe=False
+    stage='callback_server';began=time.monotonic()
     async with aiohttp.ClientSession() as http:
         bridge.api=CallAPI(http,account,token,credentials['app_sid'])
         try:
             public,port=await listen(bridge.public_app());runners.append(public)
+            stage='tunnel_start'
             tunnel,tunnel_reader,bridge.public_base=await start_tunnel(port,summary['tunnel_diagnostics'],
                 on_started=lambda process:bridge.journal.update(tunnel_pid=process.pid,tunnel_port=port))
-            await wait_for_tunnel_health(http,bridge.public_base,bridge.nonce,diagnostics=summary['tunnel_diagnostics'])
+            stage='tunnel_health'
+            await wait_for_tunnel_health(http,bridge.public_base,bridge.nonce,diagnostics=summary['tunnel_diagnostics'],process=tunnel)
+            stage='twilio_app_check'
             app=await bridge.api.request('GET','Applications/'+credentials['app_sid'])
             if app.get('account_sid')!=account or app.get('sid')!=credentials['app_sid']:
                 raise RuntimeError('sdk_owned_app_identity_mismatch')
-            app_updated=True
+            app_updated=True;stage='twilio_app_route'
             bridge.journal.update(app_voice_url=bridge.public_base+'/voice/'+bridge.nonce)
             await bridge.api.request('POST','Applications/'+credentials['app_sid'],{
                 'VoiceUrl':bridge.public_base+'/voice/'+bridge.nonce,'VoiceMethod':'POST',
                 'StatusCallback':bridge.public_base+'/parent/'+bridge.nonce,'StatusCallbackMethod':'POST'})
+            stage='local_server'
             local,port=await listen(bridge.local_app());runners.append(local)
             bridge.local_origin='http://127.0.0.1:'+str(port)
+            stage='renderer_start'
             await bridge.start_renderer()
+            stage='live_session_startup'
             await before_dial() # Existing Live prewarm and immutable one-attempt slot.
-            bridge.journal.before_connect()
+            bridge.journal.before_connect();stage='connect'
             summary['status']='connect_attempted';bridge.log('single_sdk_connect_command')
             await bridge.ws.send_json({'type':'connect'})
             watchers=[asyncio.create_task(bridge.ended.wait()),asyncio.create_task(stop_event.wait()),
@@ -636,6 +708,9 @@ async def run(*, adapter, credentials, output_dir, target, on_connected, on_voic
             bridge.failure=bridge.failure or (reason if SAFE_REASON.fullmatch(reason) else type(exc).__name__)
             if not bridge.closing:bridge.close_fence(bridge.failure)
             summary['error_type']=type(exc).__name__
+            # Original cause: stage and fixed reason are fixed before any cleanup can add its own errors.
+            summary['failure']={'stage':stage,'error_type':type(exc).__name__,'reason':failure_reason(exc),
+                                'elapsed_seconds':round(time.monotonic()-began,3)}
             if isinstance(exc,asyncio.CancelledError):raise
         finally:
             if not bridge.closing:bridge.close_fence('sdk_cleanup')
@@ -665,14 +740,12 @@ async def run(*, adapter, credentials, output_dir, target, on_connected, on_voic
                 try:await runner.cleanup()
                 except Exception as exc:
                     local_stopped=False;errors.append({'stage':'loopback_server','type':type(exc).__name__})
-            try:
-                if tunnel:
-                    if tunnel.returncode is None:tunnel.terminate()
-                    try:await asyncio.wait_for(tunnel.wait(),3)
-                    except TimeoutError:tunnel.kill();await tunnel.wait()
-                if tunnel_reader:tunnel_reader.cancel();await asyncio.gather(tunnel_reader,return_exceptions=True)
-            except Exception as exc:
-                local_stopped=False;errors.append({'stage':'callback_tunnel','type':type(exc).__name__})
+            # start_tunnel may fail before returning a handle, after an uncertain shutdown.
+            tunnel_cleanup_error=summary['tunnel_diagnostics'].get('tunnel_cleanup_error_type')
+            try:await stop_tunnel(tunnel,tunnel_reader)
+            except Exception as exc:tunnel_cleanup_error=type(exc).__name__
+            if tunnel_cleanup_error:
+                local_stopped=False;errors.append({'stage':'callback_tunnel','type':tunnel_cleanup_error})
             # Reconcile any authentic IDs learned during asynchronous teardown.
             if physical_safe:
                 rows={row['sid'] for row in bridge.journal.data.get('provider_calls',[])}

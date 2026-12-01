@@ -27,6 +27,15 @@ def stream_twiml(public_base, nonce):
     return '<Response><Connect><Stream url=' + quoteattr(url) + ' /></Connect><Hangup /></Response>'
 
 
+def health_proof(nonce):
+    """Proves the health answer came from the process that owns this call's nonce."""
+    return hmac.new(nonce.encode(), b'outbound-call-tunnel-health', hashlib.sha256).hexdigest()[:32]
+
+
+def health_response(nonce):
+    return web.Response(text='ready', headers={'X-Call-Health': health_proof(nonce)})
+
+
 def signature(token: str, url: str, params=None) -> str:
     data = url
     for key in sorted(set(params or {})):
@@ -135,7 +144,7 @@ class PhoneBridge:
         app.router.add_post('/status/'+self.nonce, self.status)
         if self.voicemail_enabled:
             app.router.add_post('/answer/'+self.nonce, self.answer)
-        app.router.add_get('/health/'+self.nonce, lambda r: web.Response(text='ready'))
+        app.router.add_get('/health/'+self.nonce, lambda r: health_response(self.nonce))
         return app
 
     def set_call_sid(self, sid):

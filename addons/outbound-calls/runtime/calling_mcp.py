@@ -90,6 +90,7 @@ _RECEIPT_FIELDS = (
     "answered_by", "delivery", "recipient_number", "recipient_name", "destination_last4",
     'transport','parent_call_id','child_call_id','physical_calls_terminal','local_resources_stopped',
     'admission_restored','phone_dial_returned','sdk_safe_before_phone_leg','sdk_leg_states',
+    'failure_stage','startup_failure','tunnel','app_server_stderr',
 )
 
 

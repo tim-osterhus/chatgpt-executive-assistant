@@ -60,6 +60,10 @@ class AmdUnknownTests(unittest.IsolatedAsyncioTestCase):
     async def codec(self):
         await self.phone.media_event({'type': 'codec', 'codec': 'opus'})
 
+    async def clock(self, rendered=48000):
+        await self.phone.media_event({'type': 'clock', 'sampleRate': 48000, 'rendered': rendered,
+                                      'renderedAtMs': int(sdk_phone.time.time() * 1000)})
+
     async def settle(self):
         if self.phone.mode_task: await asyncio.gather(self.phone.mode_task, return_exceptions=True)
         await asyncio.sleep(0)
@@ -71,6 +75,7 @@ class AmdUnknownTests(unittest.IsolatedAsyncioTestCase):
         return json.loads(self.phone.journal.path.read_text())
 
     async def test_unknown_before_codec_opens_interactive_path_once_when_ready(self):
+        await self.clock()
         await self.child('in-progress')
         self.assertEqual((await self.amd('unknown'))[0], 204)
         self.assertIsNone(self.phone.mode); self.connected.assert_not_awaited()  # Codec not yet observed.
@@ -83,12 +88,14 @@ class AmdUnknownTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.phone.delivery(), {'kind': 'human', 'human_conversation_confirmed': False})
 
     async def test_unknown_after_codec_and_child_ready_opens_immediately(self):
+        await self.clock()
         await self.child('in-progress'); await self.codec()
         self.assertIsNone(self.phone.mode)  # Voicemail-enabled calls wait for AMD before any audio.
         await self.amd('unknown'); await self.settle()
         self.assertEqual(self.phone.mode, 'human'); self.connected.assert_awaited_once()
 
     async def test_duplicate_and_reentrant_signals_never_reopen_or_change_the_result(self):
+        await self.clock()
         await self.child('in-progress'); await self.codec(); await self.amd('unknown'); await self.settle()
         await self.amd('unknown'); await self.amd('machine_end_beep'); await self.codec(); await self.child('in-progress')
         self.phone.maybe_open_audio(); await self.settle()
@@ -134,9 +141,39 @@ class AmdUnknownTests(unittest.IsolatedAsyncioTestCase):
         for value, mode in (('human', 'human'), ('machine_end_beep', 'voicemail'), ('machine_end_silence', 'voicemail')):
             with self.subTest(value=value):
                 await self.asyncTearDown(); await self.asyncSetUp()
+                await self.clock()
                 await self.child('in-progress'); await self.codec(); await self.amd(value); await self.settle()
                 self.assertEqual(self.phone.mode, mode); self.assertFalse(self.phone.closing)
                 (self.connected if mode == 'human' else self.voicemail).assert_awaited_once()
+
+    async def test_ringing_clock_pause_recovers_for_voicemail_after_amd(self):
+        now = Mock(return_value=100.0)
+        with patch.object(sdk_phone, 'time', Mock(monotonic=now, time=now)):
+            await self.clock()
+            await self.child('ringing')
+            await self.codec()
+            watchdog = self.phone.task(self.phone.watchdog())
+            await asyncio.sleep(0)
+            now.return_value = 108.6
+            await asyncio.sleep(.3)
+            self.assertFalse(self.phone.closing)
+            self.assertFalse(watchdog.done())
+
+            await self.child('in-progress')
+            await self.amd('machine_end_beep')
+            await self.clock()  # A repeated heartbeat cannot unlock voicemail.
+            self.assertIsNone(self.phone.mode)
+            self.connected.assert_not_awaited()
+            self.voicemail.assert_not_awaited()
+
+            now.return_value = 109.0
+            await self.clock(96000)
+            await self.clock(144000)
+            await self.settle()
+            self.assertEqual(self.phone.mode, 'voicemail')
+            self.voicemail.assert_awaited_once_with(self.phone)
+            self.assertEqual(self.state()['child_sid'], CHILD)
+            self.assertFalse(self.phone.closing)
 
     async def test_child_status_event_is_sanitized_status_and_elapsed_only(self):
         for status in ('ringing', 'in-progress', 'mystery-status'):

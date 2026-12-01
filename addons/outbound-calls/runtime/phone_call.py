@@ -10,16 +10,28 @@ import contextlib
 import json
 import os
 import re
+import hmac
 import secrets
 import shutil
+import socket
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import aiohttp
-from phone_bridge import PhoneBridge, stream_twiml
+from phone_bridge import PhoneBridge, health_proof, stream_twiml
 from voicemail import AMD_TIMEOUT_SECONDS, VOICEMAIL_MAX_SECONDS, call_settings
 
+# Public DNS/HTTPS readiness budget for a fresh quick tunnel, measured from the end of edge registration.
+# The former 60 s was exhausted by 57 polls in one failed run; 120 s doubles the window while staying
+# finite (registration has its own 45 s bound). Local resolution is only tried after a public
+# resolver reports the name, or after DNS_ONLY_SECONDS, so an early local lookup cannot prime a
+# negative cache; after that, a verified HTTPS answer is accepted even if every DoH answer is stale.
+TUNNEL_READY_SECONDS = 120
+DNS_ONLY_SECONDS = 10
+HEALTH_ATTEMPT_SECONDS = 3
+DOH_RESOLVERS = (('dns.google', 'https://dns.google/resolve'),
+                 ('cloudflare', 'https://cloudflare-dns.com/dns-query'))
 ENV_NAMES = {'TWILIO_ACCOUNT_SID', 'TWILIO_AUTH_TOKEN', 'TWILIO_FROM_NUMBER', 'TWILIO_API_KEY_SID', 'TWILIO_API_KEY_SECRET'}
 
 
@@ -66,6 +78,15 @@ def call_parameters(public_base, nonce, from_number, *, target, max_call_seconds
     return params
 
 
+FIXED_REASON = re.compile(r'[a-z][a-z0-9_]{2,63}')
+
+
+def failure_reason(exc):
+    """A fixed, lowercase reason code from our own exceptions; never free text from a provider."""
+    reason = getattr(exc, 'reason', None) or (str(exc) if isinstance(exc, RuntimeError) else '')
+    return reason if FIXED_REASON.fullmatch(reason) else None
+
+
 class TunnelSetupError(RuntimeError):
     """Fixed, redacted setup reason safe to retain in local evidence."""
     def __init__(self, reason):
@@ -86,6 +107,29 @@ def inspect_tunnel_log(data, diagnostics):
     if b'dial tcp [' in lower: diagnostics['ipv6_dial_failure'] = True
 
 
+async def stop_tunnel(process, reader=None):
+    """Stop the owned process with bounded waits, and always join its log reader."""
+    try:
+        if process is None:
+            return
+        # The process may exit between checking returncode and sending either signal.
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.terminate()
+        try:
+            await asyncio.wait_for(process.wait(), 3)
+        except TimeoutError:
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+            # Even after kill, a descendant holding the stderr pipe can delay wait().
+            await asyncio.wait_for(process.wait(), 3)
+    finally:
+        if reader is not None:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+
+
 async def start_tunnel(port, diagnostics=None, registration_timeout=45, on_started=None):
     # No saved cloudflared credentials/configuration; no ingress is persisted.
     diagnostics = diagnostics if diagnostics is not None else {}
@@ -96,14 +140,6 @@ async def start_tunnel(port, diagnostics=None, registration_timeout=45, on_start
         '--no-autoupdate', '--protocol', 'http2', '--loglevel', 'info',
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
         env={k:v for k,v in os.environ.items() if k in {'PATH','HOME','TMPDIR','LANG','LC_ALL','SSL_CERT_FILE','SSL_CERT_DIR'}})
-    if on_started is not None:
-        try:
-            on_started(process)
-        except BaseException:
-            if process.returncode is None:process.terminate()
-            try:await asyncio.wait_for(process.wait(),3)
-            except TimeoutError:process.kill();await process.wait()
-            raise
     ready = asyncio.Event()
     public_url = None
     async def read_logs():
@@ -120,7 +156,7 @@ async def start_tunnel(port, diagnostics=None, registration_timeout=45, on_start
                     diagnostics['non_banner_or_reserved_url_ignored'] = True
                     continue
                 public_url = candidate
-                diagnostics.update(hostname_assigned=True, url_from_creation_banner=True, reserved_hostname_selected=False)
+                diagnostics.update(assigned_hostname=urlsplit(candidate).hostname, hostname_assigned=True, url_from_creation_banner=True, reserved_hostname_selected=False)
             if public_url and diagnostics.get('connection_registered'):
                 if not ready.is_set():
                     diagnostics.update(phase='edge_registered', registered_elapsed_seconds=round(time.monotonic()-started,3))
@@ -128,78 +164,130 @@ async def start_tunnel(port, diagnostics=None, registration_timeout=45, on_start
         if not ready.is_set():
             diagnostics['process_exited_before_registration'] = True
             ready.set()  # Wake startup so it can fail immediately on EOF.
-    task = asyncio.create_task(read_logs())
+    task = None
     try:
-        await asyncio.wait_for(ready.wait(), registration_timeout)
+        if on_started is not None:
+            on_started(process)
+        task = asyncio.create_task(read_logs())
+        try:
+            await asyncio.wait_for(ready.wait(), registration_timeout)
+        except TimeoutError:
+            raise TunnelSetupError('tunnel_registration_timeout') from None
         if diagnostics.get('process_exited_before_registration'):
             raise TunnelSetupError('tunnel_exited_before_registration')
         return process, task, public_url
     except BaseException as exc:
-        reason = 'tunnel_registration_timeout' if isinstance(exc, TimeoutError) else getattr(exc, 'reason', 'tunnel_start_failed')
-        diagnostics.update(phase='failed', failure_reason=reason)
-        if process.returncode is None: process.terminate()
-        try: await asyncio.wait_for(process.wait(), 3)
-        except TimeoutError: process.kill(); await process.wait()
-        task.cancel(); await asyncio.gather(task, return_exceptions=True)
-        if isinstance(exc, TimeoutError): raise TunnelSetupError(reason) from None
+        diagnostics.update(phase='failed', failure_reason=getattr(exc, 'reason', 'tunnel_start_failed'))
+        try:
+            await stop_tunnel(process, task)
+        except Exception as cleanup_exc:
+            diagnostics['tunnel_cleanup_error_type'] = type(cleanup_exc).__name__
         raise
 
 
-async def wait_for_tunnel_health(http, public_url, nonce, timeout=60, diagnostics=None):
-    """Gate the first OS lookup on public DNS publication to avoid negative caching.
+async def _public_dns(http, host, diagnostics, budget):
+    """One round over public DoH resolvers: True when any lists the assigned name. Readiness hint only."""
+    attempt = min(HEALTH_ATTEMPT_SECONDS, budget)
+    async def ask(name, url):
+        try:
+            async with http.get(url, params={'name': host, 'type': 'A'}, headers={'Accept': 'application/dns-json'},
+                                timeout=aiohttp.ClientTimeout(total=attempt)) as response:
+                data = await response.json(content_type=None)
+                if not isinstance(data, dict): raise ValueError('Unexpected DNS JSON shape')
+                status = data.get('Status')
+                if response.status == 200 and status == 0 and any(
+                        isinstance(answer, dict) and answer.get('type') in {1, 28} for answer in data.get('Answer', [])):
+                    return name, 'published'
+                return name, 'NXDOMAIN' if status == 3 else 'HTTP%d' % response.status if response.status != 200 else 'not_published'
+        except (aiohttp.ClientError, TimeoutError, ValueError, TypeError) as exc:
+            return name, type(exc).__name__
+    results = dict(await asyncio.gather(*(ask(name, url) for name, url in DOH_RESOLVERS)))
+    diagnostics['public_dns_attempts'] = diagnostics.get('public_dns_attempts', 0) + 1
+    diagnostics['public_dns_last'] = results
+    return 'published' in results.values()
 
-    DoH is a readiness signal only. The public HTTPS request still uses ordinary
-    OS resolution and certificate verification; no DNS/IP override is installed.
+
+async def _probe_health(http, public_url, nonce, budget):
+    """(verdict, detail). Ordinary OS resolution, verified TLS, no redirects, bounded body, nonce proof."""
+    try:
+        async with http.get(public_url+'/health/'+nonce, allow_redirects=False,
+                            timeout=aiohttp.ClientTimeout(total=min(HEALTH_ATTEMPT_SECONDS, budget))) as response:
+            if response.status != 200:
+                return ('redirect' if 300 <= response.status < 400 else 'http_status'), 'HTTP%d' % response.status
+            body = b''
+            async for chunk in response.content.iter_chunked(64):
+                body += chunk
+                if len(body) > 64: break
+            proof = response.headers.get('X-Call-Health', '')
+            if body != b'ready' or not proof.isascii() or not hmac.compare_digest(proof, health_proof(nonce)):
+                return 'invalid_response', 'HTTP200_unexpected_answer'
+            return 'ready', None
+    except aiohttp.ClientConnectorCertificateError: return 'tls', 'ClientConnectorCertificateError'
+    except aiohttp.ClientSSLError: return 'tls', 'ClientSSLError'
+    except aiohttp.ClientConnectorError as exc:
+        # Distinguish name resolution from a reachable name whose connection fails.
+        dns = isinstance(exc, getattr(aiohttp, 'ClientConnectorDNSError', ())) or isinstance(exc.os_error, socket.gaierror)
+        return ('dns' if dns else 'connect'), type(exc).__name__
+    except TimeoutError: return 'timeout', 'TimeoutError'
+    except aiohttp.ClientError as exc: return 'client_error', type(exc).__name__
+
+
+async def wait_for_tunnel_health(http, public_url, nonce, timeout=TUNNEL_READY_SECONDS, diagnostics=None,
+                                 process=None, clock=time.monotonic, sleep=asyncio.sleep):
+    """Wait until the assigned quick-tunnel host serves this process's health answer over verified HTTPS.
+
+    Public DoH only says when to start; it never vetoes a verified HTTPS answer. Success needs a 200,
+    exact body and nonce proof from the assigned host with no redirect. Nothing overrides DNS or TLS.
+    `timeout` is the TOTAL budget: every request is capped by what remains, no probe starts after it
+    ends, and an answer that arrives after it is not accepted.
     """
     diagnostics = diagnostics if diagnostics is not None else {}
-    diagnostics['phase'] = 'dns_publication'
-    started = time.monotonic()
+    host = urlsplit(public_url).hostname
+    diagnostics.update(phase='dns_publication', assigned_hostname=host, health_budget_seconds=timeout)
+    started = clock()
     deadline = started + timeout
     published = False
     attempts = 0
-    while time.monotonic() < deadline:
-        request_timeout = aiohttp.ClientTimeout(total=min(3, max(.1, deadline-time.monotonic())))
+    verdicts = set()
+    while clock() < deadline:
+        if process is not None and process.returncode is not None:
+            diagnostics.update(phase='failed', failure_reason='tunnel_exited_before_health')
+            raise TunnelSetupError('tunnel_exited_before_health')
         if not published:
-            diagnostics['public_dns_attempts'] = diagnostics.get('public_dns_attempts', 0) + 1
-            try:
-                async with http.get('https://dns.google/resolve', params={'name':urlsplit(public_url).hostname, 'type':'A'},
-                                    headers={'Accept':'application/dns-json'}, timeout=request_timeout) as response:
-                    diagnostics['public_dns_http_status'] = response.status
-                    data = await response.json(content_type=None)
-                    if not isinstance(data, dict): raise ValueError('Unexpected DNS JSON shape')
-                    status = data.get('Status')
-                    diagnostics['public_dns_status'] = status if isinstance(status, int) else None
-                    published = response.status == 200 and status == 0 and any(
-                        isinstance(answer, dict) and answer.get('type') in {1,28} for answer in data.get('Answer', []))
-                    if published:
-                        diagnostics.update(public_dns_published=True, public_dns_wait_seconds=round(time.monotonic()-started,3), phase='public_health')
-                    else: diagnostics['last_public_dns_error_type'] = 'NXDOMAIN' if status == 3 else 'not_published'
-            except (aiohttp.ClientError, TimeoutError, ValueError, TypeError) as exc:
-                diagnostics['last_public_dns_error_type'] = type(exc).__name__
-            if not published:
-                await asyncio.sleep(min(1, max(0, deadline-time.monotonic())))
-                continue
-        attempts += 1
-        try:
-            async with http.get(public_url+'/health/'+nonce, allow_redirects=False,
-                                timeout=aiohttp.ClientTimeout(total=min(3, max(.1, deadline-time.monotonic())))) as response:
-                diagnostics['last_health_http_status'] = response.status
-                if response.status == 200 and await response.text() == 'ready':
-                    diagnostics.update(phase='public_ready', health_attempts=attempts)
-                    return response.status
-                last_error = 'HTTP'+str(response.status)
-        except (aiohttp.ClientError, TimeoutError) as exc:
-            last_error = type(exc).__name__
-        diagnostics.update(last_health_error_type=last_error, health_attempts=attempts)
-        await asyncio.sleep(min(1, max(0, deadline-time.monotonic())))
-    reason = 'public_health_timeout' if published else 'dns_publication_timeout'
-    diagnostics.update(phase='failed', failure_reason=reason)
+            published = await _public_dns(http, host, diagnostics, deadline-clock())
+            if published:
+                diagnostics.update(public_dns_published=True, public_dns_wait_seconds=round(clock()-started, 3), phase='public_health')
+            if clock() >= deadline: break  # budget ended during the lookup: no probe
+        if published or clock() - started >= DNS_ONLY_SECONDS:
+            attempts += 1
+            verdict, detail = await _probe_health(http, public_url, nonce, deadline-clock())
+            if clock() >= deadline and verdict == 'ready':
+                verdict, detail = 'timeout', 'TimeoutError'  # arrived after the budget: not accepted
+            verdicts.add(verdict)
+            diagnostics.update(health_attempts=attempts, last_health_verdict=verdict, last_health_error_type=detail)
+            if verdict == 'ready':
+                if process is not None and process.returncode is not None:
+                    diagnostics.update(phase='failed', failure_reason='tunnel_exited_before_health')
+                    raise TunnelSetupError('tunnel_exited_before_health')
+                diagnostics.update(phase='public_ready', public_ready_seconds=round(clock()-started, 3),
+                                   ready_via='dns_then_https' if published else 'https_despite_public_dns')
+                return 200
+            diagnostics['phase'] = 'public_health'
+            delay = min(1.5 ** (attempts-1), 4)
+        else:
+            delay = 1
+        await sleep(min(delay, max(0, deadline-clock())))
+    if verdicts & {'redirect', 'invalid_response'}: reason = 'public_health_rejected'
+    elif verdicts - {'dns'}: reason = 'public_health_timeout'
+    elif verdicts: reason = 'local_dns_resolution_timeout' if published else 'dns_publication_timeout'
+    else: reason = 'public_health_timeout' if published else 'dns_publication_timeout'  # budget ended before any probe
+    diagnostics.update(phase='failed', failure_reason=reason, public_dns_published=published)
     raise TunnelSetupError(reason)
 
 
-async def prepare_dial(http, public_url, nonce, before_dial=None, diagnostics=None):
+async def prepare_dial(http, public_url, nonce, before_dial=None, diagnostics=None, process=None):
     """Gate paid session startup and dialing on a successful public health check."""
-    await wait_for_tunnel_health(http, public_url, nonce, diagnostics=diagnostics)
+    await wait_for_tunnel_health(http, public_url, nonce, diagnostics=diagnostics, process=process)
     if before_dial is not None:
         await before_dial()
 
@@ -265,7 +353,7 @@ async def run(*, room_url, room_token, agent_identity='agent', output_dir, targe
         bridge.public_base = public_url
         timeout = aiohttp.ClientTimeout(total=15)
         async with aiohttp.ClientSession(timeout=timeout, raise_for_status=False) as http:
-            await prepare_dial(http, public_url, bridge.nonce, before_dial, diagnostics=summary['tunnel_diagnostics'])
+            await prepare_dial(http, public_url, bridge.nonce, before_dial, diagnostics=summary['tunnel_diagnostics'], process=tunnel)
             if session:
                 def user_state(event):
                     if event.new_state == 'speaking': bridge.task(bridge.clear())
@@ -328,13 +416,17 @@ async def run(*, room_url, room_token, agent_identity='agent', output_dir, targe
         summary['delivery'] = bridge.delivery()
         if summary['status'] == 'voicemail_played' and not summary['delivery'].get('playback_completed'):
             summary['status'] = 'voicemail_attempted'
-        if tunnel and tunnel.returncode is None:
-            tunnel.terminate()
-            try: await asyncio.wait_for(tunnel.wait(), 3)
-            except TimeoutError: tunnel.kill(); await tunnel.wait()
-        if drain:
-            drain.cancel(); await asyncio.gather(drain, return_exceptions=True)
+        tunnel_cleanup_error = None
+        try:
+            await stop_tunnel(tunnel, drain)
+        except Exception as exc:
+            summary['tunnel_cleanup_error_type'] = type(exc).__name__
+            if 'error_type' not in summary:
+                tunnel_cleanup_error = exc
+                summary['status'] = 'failed'
         summary['elapsed_seconds'] = round(time.monotonic()-started, 3)
         path = output/'phone-summary.json'
         path.write_text(json.dumps(summary, indent=2)+'\n'); path.chmod(0o600)
+        if tunnel_cleanup_error is not None:
+            raise tunnel_cleanup_error
     return summary
