@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -20,7 +21,8 @@ import aiohttp
 from aiohttp import web
 
 from phone_bridge import health_response, signature
-from phone_call import failure_reason, start_tunnel, stop_tunnel, wait_for_tunnel_health
+from phone_call import (TunnelSetupError, failure_reason, load_callback_tunnel, require_live_tunnel,
+                        start_tunnel, stop_tunnel, wait_for_tunnel_health)
 from sdk_call_state import SdkCallState, save
 from sdk_installation import browser_executable as default_browser
 from voicemail import AMD_TIMEOUT_SECONDS, PLAYABLE_MACHINE_RESULTS, SOURCE_RATE, VOICEMAIL_MAX_SECONDS
@@ -631,9 +633,14 @@ class SdkPhone:
             await asyncio.sleep(.25)
 
 
-async def listen(app):
+async def listen(app, port=0):
     runner=web.AppRunner(app,access_log=None);await runner.setup()
-    site=web.TCPSite(runner,'127.0.0.1',0);await site.start()
+    try:
+        site=web.TCPSite(runner,'127.0.0.1',port)
+        await site.start()
+    except BaseException:
+        await runner.cleanup()
+        raise
     return runner,site._server.sockets[0].getsockname()[1]
 
 
@@ -642,7 +649,8 @@ async def run(*, adapter, credentials, output_dir, target, on_connected, on_voic
               ring_timeout_seconds=60, voicemail_enabled=False, browser_executable=None):
     """One SDK connect. Existing runner owns call lock and immutable request slot."""
     output=Path(output_dir);account=os.environ['TWILIO_ACCOUNT_SID'];token=os.environ['TWILIO_AUTH_TOKEN']
-    bridge=SdkPhone(state_root=ROOT/'.state',output=output,request_id=output.parent.name,
+    state_root=ROOT/'.state'
+    bridge=SdkPhone(state_root=state_root,output=output,request_id=output.parent.name,
         account=account,token=token,credentials=credentials,source=os.environ['TWILIO_FROM_NUMBER'],
         target=target,adapter=adapter,max_seconds=max_call_seconds,ringing=ring_timeout_seconds,
         voicemail_enabled=voicemail_enabled,on_connected=on_connected,on_voicemail=on_voicemail,
@@ -658,16 +666,32 @@ async def run(*, adapter, credentials, output_dir, target, on_connected, on_voic
              'ring_timeout_seconds':ring_timeout_seconds,'voicemail_enabled':voicemail_enabled,
              'tunnel_diagnostics':{},'provider_playback_confirmed':False}
     errors=[];local_stopped=True;physical_safe=False
-    stage='callback_server';began=time.monotonic()
+    stage='callback_tunnel_config';began=time.monotonic()
     async with aiohttp.ClientSession() as http:
         bridge.api=CallAPI(http,account,token,credentials['app_sid'])
         try:
-            public,port=await listen(bridge.public_app());runners.append(public)
+            callback=load_callback_tunnel(state_root)
+            stage='callback_server'
+            try:
+                public,port=await listen(bridge.public_app(),callback.port if callback else 0)
+            except OSError as exc:
+                if callback and exc.errno==errno.EADDRINUSE:
+                    raise TunnelSetupError('callback_port_in_use') from None
+                raise
+            runners.append(public)
             stage='tunnel_start'
+            tunnel_options={}
+            tunnel_identity={'tunnel_port':port}
+            if callback:
+                run_id=secrets.token_hex(16)
+                tunnel_options.update(callback=callback,run_id=run_id)
+                tunnel_identity.update(tunnel_mode='named',tunnel_run_id=run_id)
             tunnel,tunnel_reader,bridge.public_base=await start_tunnel(port,summary['tunnel_diagnostics'],
-                on_started=lambda process:bridge.journal.update(tunnel_pid=process.pid,tunnel_port=port))
+                on_started=lambda process:bridge.journal.update(tunnel_pid=process.pid,**tunnel_identity),
+                **tunnel_options)
             stage='tunnel_health'
             await wait_for_tunnel_health(http,bridge.public_base,bridge.nonce,diagnostics=summary['tunnel_diagnostics'],process=tunnel)
+            require_live_tunnel(tunnel,summary['tunnel_diagnostics'])
             stage='twilio_app_check'
             app=await bridge.api.request('GET','Applications/'+credentials['app_sid'])
             if app.get('account_sid')!=account or app.get('sid')!=credentials['app_sid']:
@@ -681,9 +705,12 @@ async def run(*, adapter, credentials, output_dir, target, on_connected, on_voic
             local,port=await listen(bridge.local_app());runners.append(local)
             bridge.local_origin='http://127.0.0.1:'+str(port)
             stage='renderer_start'
+            require_live_tunnel(tunnel,summary['tunnel_diagnostics'])
             await bridge.start_renderer()
             stage='live_session_startup'
+            require_live_tunnel(tunnel,summary['tunnel_diagnostics'])
             await before_dial() # Existing Live prewarm and immutable one-attempt slot.
+            require_live_tunnel(tunnel,summary['tunnel_diagnostics'])
             bridge.journal.before_connect();stage='connect'
             summary['status']='connect_attempted';bridge.log('single_sdk_connect_command')
             await bridge.ws.send_json({'type':'connect'})

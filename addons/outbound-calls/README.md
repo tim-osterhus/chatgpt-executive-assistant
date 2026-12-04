@@ -50,7 +50,7 @@ Receipts carry the exact Call SID, carrier status, `answered_by`, end reason, tr
 
 Neither voicemail status proves that a mailbox saved the message or that a person heard it. Answering-machine detection pauses briefly at pickup and can misclassify. With the SDK transport, an `unknown` result opens the normal conversation, but the receipt keeps `answered_by: unknown` and never claims a confirmed person.
 
-Startup and tunnel failures stay `partial_or_failed` and keep their original cause. A receipt may add `failure` (a fixed reason such as `app_server_initialize_timeout` or `dns_publication_timeout`), `failure_stage`, `startup_failure` (RPC, finite limit, elapsed seconds), `tunnel` (assigned temporary hostname, phase, DNS and HTTPS diagnostics) and a short, capped, redacted tail of the app-server's stderr. The app-server allows 20 seconds for `initialize`, 22 seconds for `thread/realtime/start`, and 7 seconds for other requests. A fresh quick tunnel gets up to 120 seconds after edge registration: public DNS only suggests when to start, and the call proceeds only when the assigned host answers this call's health check over verified HTTPS (status 200, exact body, nonce-bound proof, no redirects). Older receipts simply lack these optional fields.
+Startup and tunnel failures stay `partial_or_failed` and keep their original cause. A receipt may add `failure` (a fixed reason such as `app_server_initialize_timeout` or `dns_publication_timeout`), `failure_stage`, `startup_failure` (RPC, finite limit, elapsed seconds), `tunnel` (assigned hostname, phase, DNS and HTTPS diagnostics) and a short, capped, redacted tail of the app-server's stderr. The app-server allows 20 seconds for `initialize`, 22 seconds for `thread/realtime/start`, and 7 seconds for other requests. The callback tunnel gets up to 120 seconds after edge registration: public DNS only suggests when to start, and the call proceeds only when the assigned host answers this call's health check over verified HTTPS (status 200, exact body, nonce-bound proof, no redirects). Older receipts simply lack these optional fields.
 
 ## Phone transports
 
@@ -60,6 +60,8 @@ Startup and tunnel failures stay `partial_or_failed` and keep their original cau
 | --- | --- | --- |
 | `sdk` (default) | Your installed Google Chrome as a headless renderer, the pinned Twilio Voice SDK, and a per-call callback tunnel | Opus at 48 kHz. Requires an owned TwiML App and API key, created only by an explicit setup command. |
 | `media_streams` | A loopback LiveKit room and a per-call Media Streams tunnel | Legacy route. Selectable with `--transport media_streams`. |
+
+SDK and Media Streams use Cloudflare Quick Tunnels by default. SDK installations can opt into a [dedicated named Cloudflare callback tunnel](SETUP.md#optional-named-cloudflare-callback-tunnel-sdk) for a fixed hostname. Each call owns its connector.
 
 The SDK renderer uses a temporary profile with no microphone permission and no speaker output. Setup never downloads a browser. It records the Chrome path and version it detects, or the path you pass with `--chrome`. Each call mints a short-lived token for the configured limit, journals the SDK parent leg and phone child leg separately, and restores admission only after both legs end and local processes stop. There is no transport fallback or automatic redial.
 

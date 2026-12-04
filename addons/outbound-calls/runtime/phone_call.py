@@ -14,7 +14,9 @@ import hmac
 import secrets
 import shutil
 import socket
+import stat
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -94,6 +96,63 @@ class TunnelSetupError(RuntimeError):
         super().__init__(reason)
 
 
+@dataclass(frozen=True)
+class CallbackTunnel:
+    hostname: str
+    port: int
+    token_file: Path
+
+    @property
+    def public_url(self):
+        return 'https://' + self.hostname
+
+
+def callback_token_file(state_root):
+    return Path(state_root).absolute() / 'callback-tunnel/token'
+
+
+def load_callback_tunnel(state_root):
+    """Read optional routing settings. Only cloudflared reads the token contents."""
+    directory = Path(state_root) / 'callback-tunnel'
+    config = directory / 'config.json'
+    try:
+        mode = config.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise TunnelSetupError('callback_tunnel_config_invalid') from None
+    try:
+        if not stat.S_ISREG(mode):
+            raise ValueError
+        data = json.loads(config.read_text(encoding='utf-8'))
+        if not isinstance(data, dict) or set(data) != {'hostname', 'port'}:
+            raise ValueError
+        host, port = data['hostname'], data['port']
+        label = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+        if (not isinstance(host, str) or len(host) > 253
+                or not re.fullmatch(rf'(?:{label}\.)+(?=[a-z]){label}', host)
+                or type(port) is not int or not 1 <= port <= 65535):
+            raise ValueError
+    except (OSError, ValueError):
+        raise TunnelSetupError('callback_tunnel_config_invalid') from None
+    token_file = callback_token_file(state_root)
+    try:
+        token = token_file.lstat()
+        if (not stat.S_ISREG(token.st_mode) or stat.S_IMODE(token.st_mode) != 0o600
+                or token.st_uid != os.geteuid() or token.st_size == 0):
+            raise ValueError
+    except (OSError, ValueError):
+        raise TunnelSetupError('callback_tunnel_token_unusable') from None
+    return CallbackTunnel(host, port, token_file)
+
+
+def require_live_tunnel(process, diagnostics=None, reason='tunnel_exited_before_dial'):
+    if process is not None and process.returncode is not None:
+        if diagnostics is not None:
+            diagnostics.update(phase='failed', failure_reason=reason)
+        raise TunnelSetupError(reason)
+
+
 def inspect_tunnel_log(data, diagnostics):
     """Retain categories only; raw logs contain ephemeral URLs and edge IPs."""
     lower = data.lower()
@@ -130,24 +189,35 @@ async def stop_tunnel(process, reader=None):
             await asyncio.gather(reader, return_exceptions=True)
 
 
-async def start_tunnel(port, diagnostics=None, registration_timeout=45, on_started=None):
-    # No saved cloudflared credentials/configuration; no ingress is persisted.
+async def start_tunnel(port, diagnostics=None, registration_timeout=45, on_started=None, *,
+                       callback=None, run_id=None):
     diagnostics = diagnostics if diagnostics is not None else {}
     started = time.monotonic()
     diagnostics['phase'] = 'starting'
+    args = ['tunnel', '--config', '/dev/null']
+    public_url = None
+    if callback is None:
+        args.extend(['--url', f'http://127.0.0.1:{port}'])
+    args.extend(['--no-autoupdate', '--protocol', 'http2', '--loglevel', 'info'])
+    if callback is not None:
+        if callback.port != port:
+            raise TunnelSetupError('callback_tunnel_port_mismatch')
+        if not isinstance(run_id, str) or not re.fullmatch(r'[0-9a-f]{32}', run_id):
+            raise TunnelSetupError('callback_tunnel_run_id_invalid')
+        args.extend(['--tag', 'callback-run=' + run_id, 'run', '--token-file', str(callback.token_file)])
+        public_url = callback.public_url
+        diagnostics.update(mode='named', assigned_hostname=callback.hostname, hostname_assigned=True)
     process = await asyncio.create_subprocess_exec(
-        shutil.which('cloudflared'), 'tunnel', '--config', '/dev/null', '--url', f'http://127.0.0.1:{port}',
-        '--no-autoupdate', '--protocol', 'http2', '--loglevel', 'info',
+        shutil.which('cloudflared'), *args,
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
         env={k:v for k,v in os.environ.items() if k in {'PATH','HOME','TMPDIR','LANG','LC_ALL','SSL_CERT_FILE','SSL_CERT_DIR'}})
     ready = asyncio.Event()
-    public_url = None
     async def read_logs():
         nonlocal public_url
         while line := await process.stderr.readline():
             inspect_tunnel_log(line, diagnostics)
-            match = re.search(rb'https://[a-z0-9-]+\.trycloudflare\.com', line)
-            if match and public_url is None:
+            match = re.search(rb'https://[a-z0-9-]+\.trycloudflare\.com', line) if public_url is None else None
+            if match:
                 candidate = match.group().decode()
                 label = urlsplit(candidate).hostname.split('.')[0]
                 # The current cloudflared emits the assigned URL inside its box banner.
@@ -234,7 +304,7 @@ async def _probe_health(http, public_url, nonce, budget):
 
 async def wait_for_tunnel_health(http, public_url, nonce, timeout=TUNNEL_READY_SECONDS, diagnostics=None,
                                  process=None, clock=time.monotonic, sleep=asyncio.sleep):
-    """Wait until the assigned quick-tunnel host serves this process's health answer over verified HTTPS.
+    """Wait until the callback host serves this process's health answer over verified HTTPS.
 
     Public DoH only says when to start; it never vetoes a verified HTTPS answer. Success needs a 200,
     exact body and nonce proof from the assigned host with no redirect. Nothing overrides DNS or TLS.
@@ -250,9 +320,7 @@ async def wait_for_tunnel_health(http, public_url, nonce, timeout=TUNNEL_READY_S
     attempts = 0
     verdicts = set()
     while clock() < deadline:
-        if process is not None and process.returncode is not None:
-            diagnostics.update(phase='failed', failure_reason='tunnel_exited_before_health')
-            raise TunnelSetupError('tunnel_exited_before_health')
+        require_live_tunnel(process, diagnostics, 'tunnel_exited_before_health')
         if not published:
             published = await _public_dns(http, host, diagnostics, deadline-clock())
             if published:
@@ -266,9 +334,7 @@ async def wait_for_tunnel_health(http, public_url, nonce, timeout=TUNNEL_READY_S
             verdicts.add(verdict)
             diagnostics.update(health_attempts=attempts, last_health_verdict=verdict, last_health_error_type=detail)
             if verdict == 'ready':
-                if process is not None and process.returncode is not None:
-                    diagnostics.update(phase='failed', failure_reason='tunnel_exited_before_health')
-                    raise TunnelSetupError('tunnel_exited_before_health')
+                require_live_tunnel(process, diagnostics, 'tunnel_exited_before_health')
                 diagnostics.update(phase='public_ready', public_ready_seconds=round(clock()-started, 3),
                                    ready_via='dns_then_https' if published else 'https_despite_public_dns')
                 return 200

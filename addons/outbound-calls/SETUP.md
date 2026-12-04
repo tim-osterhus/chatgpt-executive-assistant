@@ -66,6 +66,58 @@ This creates one TwiML App and one Standard API key named for this installation.
 
 `scripts/sdk_setup.py cleanup` deletes only the journaled App, key, and secret, and refuses while a call is active.
 
+### Optional named Cloudflare callback tunnel (SDK)
+
+Quick Tunnels are the default. Choose this option if you manage a Cloudflare domain and want a fixed HTTPS callback hostname for SDK calls. Your Cloudflare tunnel and DNS record persist. The runtime starts and stops its own connector for each call.
+
+1. In Cloudflare, create a dedicated remotely managed tunnel. Choose a lowercase callback hostname in your zone and an unused loopback port on the calling Mac. Skip the connector install command in Cloudflare. Leave the tunnel without a system service, manually started connector, or replica. The installed calling runtime supplies Cloudflared and runs it only for a call. [Cloudflare tunnel setup](https://developers.cloudflare.com/tunnel/get-started/)
+2. Publish only the callback hostname and path below, with the matching loopback port. The final ingress rule returns 404 for every unmatched request. For a dashboard setup, use a published application route with the exact **Path** and verify the resulting ingress. You can also send this JSON using Cloudflare's Update Tunnel configuration endpoint for the dedicated tunnel. Replace `callbacks.example.com` and `18761` with your hostname and port. [Cloudflare routing](https://developers.cloudflare.com/tunnel/concepts/routing/) · [Update Tunnel configuration API](https://developers.cloudflare.com/api/resources/zero_trust/subresources/tunnels/subresources/cloudflared/subresources/configurations/methods/update/)
+
+   ```json
+   {
+     "config": {
+       "ingress": [
+         {
+           "hostname": "callbacks.example.com",
+           "path": "^/(health|voice|child|amd|parent|action)/[A-Za-z0-9_-]+$",
+           "service": "http://127.0.0.1:18761"
+         },
+         {"service": "http_status:404"}
+       ]
+     }
+   }
+   ```
+
+3. In the zone, verify a proxied CNAME from the callback hostname to `<TUNNEL_ID>.cfargotunnel.com` and an active Cloudflare edge certificate for the hostname. The dashboard usually creates the record when you add the route. With the API, create the DNS record separately. Let health requests and signed Twilio webhooks reach the origin without a Cloudflare Access login, a browser challenge, a redirect, or a URL rewrite. The runtime verifies the call-specific HTTPS health proof and Twilio POST signatures. [Cloudflare routing](https://developers.cloudflare.com/tunnel/concepts/routing/)
+4. In an interactive local terminal in the installed runtime directory, paste **only** the Cloudflare connector token at the hidden prompt. Run this as the same macOS user who runs calling. The command creates a new file with mode `0600` and refuses to overwrite an existing token file. Keep the token out of shell commands, environment variables, `config.json`, and assistant chat. [Cloudflared token-file option](https://developers.cloudflare.com/tunnel/reference/run-parameters/)
+
+   ```sh
+   /bin/bash <<'SH'
+   set +x
+   set -eu
+   set -o noclobber
+   umask 077
+   mkdir -p .state/callback-tunnel
+   chmod 700 .state/callback-tunnel
+   unset callback_token
+   IFS= read -rs -p 'Cloudflare connector token: ' callback_token </dev/tty
+   printf '\n' >/dev/tty
+   test -n "$callback_token"
+   printf '%s' "$callback_token" > .state/callback-tunnel/token
+   unset callback_token
+   SH
+   ```
+
+5. Create `.state/callback-tunnel/config.json` in the installed runtime, with the same hostname and port you published. The hostname is lowercase and has no scheme or path. The port is an integer.
+
+   ```json
+   {"hostname": "callbacks.example.com", "port": 18761}
+   ```
+
+After sign-in, run `./run diagnose` and check for `status: ready_for_call_test` and `callback_tunnel_mode: named`. This validates the local files and token permissions. Check the proxied hostname and edge certificate in Cloudflare, then follow step 7 for one authorized end-to-end test. The runtime verifies public HTTPS for this call before placing it. A malformed opt-in, unusable token file, or occupied loopback port stops before dialing. Use the saved receipt to investigate a failure under its original request ID.
+
+To return to Quick Tunnels, reconcile any active or uncertain call first, then remove `.state/callback-tunnel/config.json` and confirm `callback_tunnel_mode: quick` with `./run diagnose`. For retirement, also remove the local token file, the dedicated Cloudflare tunnel, and its DNS route. Media Streams always uses Quick Tunnels.
+
 ## 5. Complete isolated ChatGPT sign-in
 
 ```sh

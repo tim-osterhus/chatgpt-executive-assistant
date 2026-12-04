@@ -4,11 +4,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import time
 
 import aiohttp
+from phone_call import callback_token_file
 from sdk_call_state import SdkCallState, save
 from sdk_installation import CHROME_CANDIDATES
 from sdk_phone import CallAPI, SdkPhone, SDK
@@ -39,6 +41,21 @@ async def stop_recorded(pid, *required):
         if command(pid) is None:return
         await asyncio.sleep(.1)
     raise RuntimeError('recorded_process_cleanup_unconfirmed')
+
+
+async def stop_callback_tunnel(state_root, state):
+    pid = state.get('tunnel_pid')
+    mode = state.get('tunnel_mode', 'quick')
+    if mode == 'named':
+        run_id = state.get('tunnel_run_id')
+        if not isinstance(run_id, str) or not re.fullmatch(r'[0-9a-f]{32}', run_id):
+            raise RuntimeError('invalid_recorded_tunnel_run_id')
+        await stop_recorded(pid, 'cloudflared', '--tag callback-run=' + run_id + ' ',
+                            'run --token-file ' + str(callback_token_file(state_root)))
+    elif mode == 'quick':
+        await stop_recorded(pid, 'cloudflared', '--url http://127.0.0.1:' + str(state.get('tunnel_port')))
+    else:
+        raise RuntimeError('invalid_recorded_tunnel_mode')
 
 
 async def recover(*, state_root, output, request_id, account, token, credentials, target, api=None):
@@ -78,7 +95,7 @@ async def recover(*, state_root, output, request_id, account, token, credentials
         for stage,operation in (
             ('driver',lambda:stop_recorded(state.get('driver_pid'),str(SDK/'driver.cjs'))),
             ('renderer',bridge.stop_renderer),
-            ('tunnel',lambda:stop_recorded(state.get('tunnel_pid'),'cloudflared','--url http://127.0.0.1:'+str(state.get('tunnel_port'))))):
+            ('tunnel',lambda:stop_callback_tunnel(state_root,state))):
             try:await operation()
             except Exception as exc:local=False;errors.append({'stage':stage,'type':type(exc).__name__})
         # A failed route-clear is retained as unresolved even when known calls ended.

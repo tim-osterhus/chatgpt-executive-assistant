@@ -96,7 +96,7 @@ def recorded_destination(run, request, config):
             "source": "legacy_configured_default"}
 
 
-_TUNNEL_FIELDS = ("assigned_hostname", "phase", "failure_reason", "health_budget_seconds", "public_dns_published",
+_TUNNEL_FIELDS = ("mode", "assigned_hostname", "phase", "failure_reason", "health_budget_seconds", "public_dns_published",
                   "public_dns_attempts", "public_dns_wait_seconds", "public_dns_last", "health_attempts",
                   "last_health_verdict", "last_health_error_type", "ready_via", "public_ready_seconds",
                   "registered_elapsed_seconds", "connection_registered", "process_exited_before_registration")
@@ -306,8 +306,14 @@ def diagnose():
     if not all(shutil.which(tool) for tool in tools):
         raise ValueError("Install this runtime's pinned media tools with the add-on setup")
     sdk = None
+    callback_tunnel_mode = "quick"
     if transport == "sdk":
         import sdk_phone, sdk_recovery
+        try:
+            if phone_call.load_callback_tunnel(STATE) is not None:
+                callback_tunnel_mode = "named"
+        except phone_call.TunnelSetupError as exc:
+            raise ValueError(exc.reason) from None
         from sdk_installation import InstallationError, load_credentials, sdk_readiness
         sdk = sdk_readiness(RUNTIME.parent, config.get("chrome_executable"))
         if not sdk["ready"]:
@@ -319,7 +325,7 @@ def diagnose():
             raise ValueError("Run scripts/sdk_setup.py install for this runtime's owned SDK resources") from exc
     return {"status": "ready_for_call_test", "codex_version": version.stdout.strip(),
             "keychain": "available", "chatgpt_login": "available", "runtime_imports": "passed",
-            "phone_transport": transport, "sdk_readiness": sdk,
+            "phone_transport": transport, "sdk_readiness": sdk, "callback_tunnel_mode": callback_tunnel_mode,
             "max_call_seconds": config.get("max_call_seconds", 2700),
             "spoken_disclosure": config.get("spoken_disclosure", True),
             "destination_last4": config["to_number"][-4:], "dial_attempted": False}
