@@ -356,20 +356,27 @@ class Watcher:
 
     def _briefing(self, watch, notice):
         evidence, report = notice["evidence"], notice["evidence"]["owner_report"]
-        text = [f"Opted-in job: {watch['job']}", f"Watch: {watch['watch_id']}",
+        text = []
+        if notice.get("classification_source") == "watcher_fallback":
+            text.append("Assessment source: Watcher fallback after five failed Jev attempts. No Jev classification is available.")
+            if notice["outcome"] == "complete":
+                text.append("Describe completion as owner-attested. The watcher used the owner's passing checks and found no matching live registered process. The checks were not independently verified.")
+            else:
+                text.append("Say the outcome remains unclear. Attribute any owner claims to the owner and describe any reported completion as unconfirmed.")
+        text.extend([f"Opted-in job: {watch['job']}", f"Watch: {watch['watch_id']}",
                 f"Owning thread: {watch['thread_id']}", f"Working directory: {watch['cwd']}",
                 f"Completion criteria: {watch['criteria']}", f"Assessed outcome: {notice['outcome']}",
                 f"Elapsed hours: {evidence['elapsed_seconds'] / 3600:.2f}",
                 f"Assessment timestamp UTC: {datetime.fromtimestamp(evidence['observed_at'], timezone.utc).isoformat()}",
                 f"Evidence source: owner_report; checkpoint: {notice['checkpoint']}",
                 f"Owner report age at assessment in seconds: {evidence['owner_report_age_seconds']}",
-                f"Owner reported state: {report['state'] if report else 'none'}; job terminal: {report.get('terminal', report['state'] == 'complete') if report else False}",
+                f"Owner reported state: {report['state'] if report else 'none'}; owner reported job terminal: {report.get('terminal', report['state'] == 'complete') if report else False}",
                 f"Owner summary: {report['summary'] if report else 'No owner report supplied.'}",
                 f"Registered process identity currently matches: {evidence['process_identity_matches']}",
                 f"Fresh running progress: {evidence['fresh_running_progress']}", evidence["evidence_limits"],
                 "Discuss this opted-in job only. This watch does not cover broad build, security, or data emergency monitoring.",
                 "A completed phone receipt does not prove that the configured recipient confirmed the job outcome." if not notice.get("recipient") else
-                "This watch's call goes to its explicitly selected recipient. A completed phone receipt does not prove that the recipient confirmed the job outcome."]
+                "This watch's call goes to its explicitly selected recipient. A completed phone receipt does not prove that the recipient confirmed the job outcome."])
         if report:
             text.extend(f"Check {c['name']}: {'passed' if c['passed'] else 'failed'}; {c.get('detail', '')}"
                         for c in report["checks"])
@@ -479,28 +486,46 @@ class Watcher:
         if notice["status"] not in UNSENT or self.now() < notice["next_attempt_at"]:
             return
         if notice["status"] == "classify_wait":
-            notice["classification_attempts"] += 1
+            if "classification" not in notice and "classification_source" not in notice:
+                notice["classification_attempts"] += 1
+                try:
+                    if self.classify is None:
+                        raise WatchError("Jev classification is not configured")
+                    result = self.classify(notice["evidence"])
+                    if not isinstance(result, dict) or result.get("outcome") not in OUTCOMES:
+                        raise WatchError("Invalid classifier result")
+                except Exception as exc:
+                    notice["last_error"] = type(exc).__name__
+                    attempts = notice["classification_attempts"]
+                    if attempts < 5:
+                        notice["next_attempt_at"] = self.now() + 60 * 2 ** attempts
+                        self._save_notice(notice)
+                        return
+                    notice["classification_source"] = "watcher_fallback"
+                else:
+                    notice["classification"] = result
+                # Keep a briefing error from rerunning a completed classification phase.
+                self._save_notice(notice)
+
+            prepared = dict(notice)
             try:
-                if self.classify is None:
-                    raise WatchError("Jev classification is not configured")
-                result = self.classify(notice["evidence"])
-                if not isinstance(result, dict) or result.get("outcome") not in OUTCOMES:
-                    raise WatchError("Invalid classifier result")
-                notice["classification"] = result
-                notice["outcome"] = self._guard_outcome(result["outcome"], notice["evidence"])
-                notice["guard_applied"] = notice["outcome"] != result["outcome"]
-                notice["briefing"] = self._briefing(watch, notice)
-                notice["focus"] = " ".join(watch["job"].split())
-                self._bound_briefing(notice)
-                notice["status"] = "ready"
+                if notice.get("classification_source") == "watcher_fallback":
+                    prepared["evidence"] = self._evidence(watch, notice["checkpoint"])
+                    proposed_outcome = "complete"
+                else:
+                    proposed_outcome = notice["classification"]["outcome"]
+                prepared["outcome"] = self._guard_outcome(proposed_outcome, prepared["evidence"])
+                prepared["guard_applied"] = prepared["outcome"] != proposed_outcome
+                prepared["briefing"] = self._briefing(watch, prepared)
+                prepared["focus"] = " ".join(watch["job"].split())
+                self._bound_briefing(prepared)
             except Exception as exc:
-                notice["last_error"] = type(exc).__name__
-                notice["next_attempt_at"] = self.now() + min(3600, 60 * 2 ** min(notice["classification_attempts"], 6))
-                if notice["classification_attempts"] >= 5:
-                    notice.update(status="classification_failed", manual_reconciliation_required=True)
-                    self._finish(watch, notice)
+                notice["preparation_error"] = type(exc).__name__
                 self._save_notice(notice)
                 return
+            notice = prepared
+            notice.pop("preparation_error", None)
+            notice["status"] = "ready"
             self._save_notice(notice)
         if watch["dry_run"]:
             notice["status"] = "dry_run"
@@ -510,12 +535,21 @@ class Watcher:
         if not watch["authorize_calls"] or self.calls is None:
             return
         # A pre-dial busy retry may be delayed: do not reuse stale running proof.
-        current_evidence = self._evidence(watch, notice["checkpoint"])
-        current_outcome = self._guard_outcome(notice["outcome"], current_evidence)
-        if current_outcome != notice["outcome"]:
-            notice.update(evidence=current_evidence, outcome=current_outcome, guard_applied=True)
-            notice["briefing"] = self._briefing(watch, notice)
-            self._bound_briefing(notice)
+        try:
+            current_evidence = self._evidence(watch, notice["checkpoint"])
+            current_outcome = self._guard_outcome(notice["outcome"], current_evidence)
+            guard_applied = current_outcome != notice["outcome"]
+            if guard_applied or notice.get("classification_source") == "watcher_fallback":
+                prepared = dict(notice, evidence=current_evidence, outcome=current_outcome,
+                                guard_applied=notice.get("guard_applied", False) or guard_applied)
+                prepared["briefing"] = self._briefing(watch, prepared)
+                self._bound_briefing(prepared)
+                notice = prepared
+        except Exception as exc:
+            notice["preparation_error"] = type(exc).__name__
+            self._save_notice(notice)
+            return
+        notice.pop("preparation_error", None)
         if notice.get("recipient") and not self._recipients_supported():
             # An older caller silently ignores unknown fields and would dial its default recipient.
             notice.update(submit_attempts=notice["submit_attempts"] + 1, last_error="recipient_unsupported")

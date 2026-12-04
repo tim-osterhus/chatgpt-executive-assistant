@@ -65,6 +65,8 @@ Owners send progress and completion reports through `assistant-watch-call progre
 
 Checkpoints are measured from registration at 24, 48, and 72 hours, and then at later multiples. Checkpoints missed while the Mac was offline coalesce into the latest one. Jev chooses `complete`, `still_running`, `failed_or_blocked`, or `unclear`. A report without passing acceptance evidence cannot support a completed-work claim. Blocked and unclear jobs stay watched unless the owner marks a failure as terminal.
 
+After five failed Jev attempts for a notice, the watcher refreshes the evidence and records `classification_source: watcher_fallback`. Its outcome is `unclear` unless the owner reports completion with passing checks and the watcher finds no matching live registered process. In that case the briefing describes completion as owner-attested. The watcher applies the usual call authorization, recipient, and dry-run rules. Existing `classification_failed` notices stay closed.
+
 The existing outcome profiles control call framing. The call voice speaks only from the supplied briefing and has no project-action authority. Call intent is saved before submission, and unknown delivery is reconciled under the original request ID. The service does not redial to resolve uncertainty.
 
 With voicemail enabled in the calling runtime, `voicemail_played` and `voicemail_submitted` are terminal delivery receipts. They finish that notice. Neither confirms a conversation, that a mailbox saved the message, or that anyone heard it.

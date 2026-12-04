@@ -11,7 +11,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from runtime import DAY, FRESH_PROGRESS_SECONDS, Store, WatchError, Watcher, bounded_json, thread_identity
@@ -461,20 +461,165 @@ class WatcherTests(unittest.TestCase):
         report = self.report(identifier, "complete", terminal=False)
         self.assertTrue(report["report"]["terminal"])
 
-    def test_classifier_failure_bounded_without_call(self):
+    def attempt_classification_four_times(self):
+        for delay in (120, 240, 480, 960):
+            self.watcher.tick()
+            self.clock.advance(delay - 1)
+            self.assertEqual(self.watcher.tick()["status"], "ok")
+            self.assertEqual(self.calls.requests, [])
+            self.clock.advance(1)
+
+    def test_classifier_fifth_failure_delivers_attested_completion_once(self):
         identifier = self.arm()
         self.report(identifier)
-        def broken(evidence):
-            raise OSError("fake key must never appear in saved diagnostics")
-        self.watcher.classify = broken
-        for _ in range(8):
-            self.watcher.tick()
-            self.clock.advance(3601)
+        classifier = self.watcher.classify = Mock(
+            side_effect=OSError("fake key must never appear in saved diagnostics"))
+        self.attempt_classification_four_times()
+        self.assertEqual(classifier.call_count, 4)
+        self.watcher.tick()
         notice = self.notice(identifier)
         self.assertEqual(notice["classification_attempts"], 5)
-        self.assertEqual(notice["status"], "classification_failed")
+        self.assertEqual(notice["status"], "submitted")
+        self.assertEqual(notice["classification_source"], "watcher_fallback")
+        self.assertNotIn("classification", notice)
         self.assertNotIn("fake key", json.dumps(notice))
+        request = self.calls.requests[0]
+        self.assertEqual(request["request_id"], notice["request_id"])
+        self.assertEqual(request["outcome"], "complete")
+        self.assertIn("completion as owner-attested", request["briefing"])
+        request_id = notice["request_id"]
+        restarted = Watcher(Store(self.store.root), classifier, self.calls, self.clock)
+        restarted.tick()
+        self.assertEqual(self.notice(identifier)["status"], "uncertain")
+        self.calls.statuses[request_id] = {"request_id": request_id, "status": "review_required"}
+        restarted.tick()
+        self.clock.advance(2 * DAY)
+        restarted.tick()
+        self.assertEqual(self.watcher.status(identifier)["watch"]["status"], "settled")
+        self.assertEqual(self.calls.requests, [request])
+        self.assertEqual(classifier.call_count, 5)
+
+    def test_invalid_classifier_uses_current_process_evidence_and_qualifies_completion_claim(self):
+        identifier = self.arm(pid=42)
+        process = self.observed
+        self.observed = None
+        self.report(identifier)
+        classifier = self.watcher.classify = Mock(return_value={"outcome": "invalid"})
+        self.attempt_classification_four_times()
+        self.assertFalse(self.notice(identifier)["evidence"]["process_identity_matches"])
+        self.observed = process
+        self.watcher.tick()
+        notice = self.notice(identifier)
+        self.assertEqual(classifier.call_count, 5)
+        self.assertEqual(notice["classification_source"], "watcher_fallback")
+        self.assertTrue(notice["guard_applied"])
+        self.assertTrue(notice["evidence"]["process_identity_matches"])
+        request, = self.calls.requests
+        self.assertEqual(request["outcome"], "unclear")
+        self.assertIn("reported completion as unconfirmed", request["briefing"])
+
+    def test_classifier_fallback_dry_run_preserves_unclear_without_current_evidence(self):
+        identifier = self.arm(dry_run=True)
+        self.watcher.progress(identifier, "Old running status", "thread-fixture")
+        self.clock.advance(DAY)
+        self.watcher.classify = Mock(side_effect=OSError)
+        self.attempt_classification_four_times()
+        self.watcher.tick()
+        notice = self.notice(identifier)
+        self.assertEqual(notice["status"], "dry_run")
+        self.assertEqual(notice["outcome"], "unclear")
+        self.assertEqual(self.watcher.status(identifier)["watch"]["status"], "active")
         self.assertEqual(self.calls.requests, [])
+
+    def test_missing_classifier_leaves_terminal_failure_unclear(self):
+        identifier = self.arm(dry_run=True)
+        self.report(identifier, "failed_or_blocked", terminal=True)
+        self.watcher.classify = None
+        self.attempt_classification_four_times()
+        self.watcher.tick()
+        notice = self.notice(identifier)
+        self.assertEqual(notice["classification_attempts"], 5)
+        self.assertEqual(notice["status"], "dry_run")
+        self.assertEqual(notice["outcome"], "unclear")
+        self.assertEqual(self.watcher.status(identifier)["watch"]["status"], "active")
+        self.assertEqual(self.calls.requests, [])
+
+    def test_busy_fallback_retry_refreshes_evidence_under_same_request_id(self):
+        identifier = self.arm(pid=42)
+        process = self.observed
+        self.observed = None
+        self.report(identifier)
+        classifier = self.watcher.classify = Mock(side_effect=OSError)
+        self.attempt_classification_four_times()
+        self.calls.mode = "busy"
+        self.watcher.tick()
+        first, = self.calls.requests
+        self.assertEqual(first["outcome"], "complete")
+        self.assertEqual(self.notice(identifier)["status"], "retry_wait")
+        self.clock.advance(120)
+        self.observed = process
+        self.calls.mode = "accepted"
+        self.watcher.tick()
+        _, second = self.calls.requests
+        self.assertEqual(second["request_id"], first["request_id"])
+        self.assertEqual(second["outcome"], "unclear")
+        self.assertIn("reported completion as unconfirmed", second["briefing"])
+        self.assertTrue(self.notice(identifier)["evidence"]["process_identity_matches"])
+        self.assertEqual(classifier.call_count, 5)
+
+    def test_fifth_attempt_recovery_preserves_classifier_outcome(self):
+        identifier = self.arm()
+        self.report(identifier, "failed_or_blocked", terminal=True)
+        self.watcher.classify = Mock(side_effect=[OSError] * 4 + [classification("failed_or_blocked")])
+        self.attempt_classification_four_times()
+        self.watcher.tick()
+        notice = self.notice(identifier)
+        self.assertEqual(notice["classification"], classification("failed_or_blocked"))
+        self.assertNotIn("classification_source", notice)
+        self.assertEqual(self.calls.requests[0]["outcome"], "failed_or_blocked")
+
+    def test_briefing_failure_does_not_consume_another_attempt_or_block_other_watches(self):
+        first, second = self.arm(), self.arm()
+        self.report(first)
+        self.report(second)
+        classifier = self.watcher.classify = Mock(side_effect=OSError)
+        self.attempt_classification_four_times()
+        original_briefing = self.watcher._briefing
+
+        def briefing(watch, notice):
+            if watch["watch_id"] == first:
+                raise RuntimeError("briefing failed")
+            return original_briefing(watch, notice)
+
+        with patch.object(self.watcher, "_briefing", side_effect=briefing):
+            self.watcher.tick()
+        self.assertEqual(self.notice(first)["preparation_error"], "RuntimeError")
+        self.assertEqual(self.notice(first)["status"], "classify_wait")
+        request, = self.calls.requests
+        self.assertEqual(request["request_id"], self.notice(second)["request_id"])
+        self.watcher.tick()
+        self.assertEqual(classifier.call_count, 10)
+        self.assertNotIn("preparation_error", self.notice(first))
+        self.assertEqual(self.notice(first)["status"], "submitted")
+
+    def test_historical_classification_failure_is_not_replayed(self):
+        identifier = self.arm()
+        self.report(identifier)
+        self.watcher.classify = Mock(side_effect=OSError)
+        self.watcher.tick()
+        with self.store.transaction():
+            notice = self.store.read("notices", f"watch-{identifier}-r1")
+            notice.update(status="classification_failed", classification_attempts=5,
+                          manual_reconciliation_required=True)
+            self.store.write("notices", notice["request_id"], notice)
+            watch = self.store.read("watches", identifier)
+            watch["active_notices"] = []
+            self.store.write("watches", identifier, watch)
+        self.clock.advance(3601)
+        self.watcher.tick()
+        self.assertEqual(self.watcher.classify.call_count, 1)
+        self.assertEqual(self.calls.requests, [])
+        self.assertEqual(self.notice(identifier), notice)
 
     def test_unarmed_jobs_are_untouched_and_private_permissions(self):
         unrelated = self.cwd / "unarmed.json"

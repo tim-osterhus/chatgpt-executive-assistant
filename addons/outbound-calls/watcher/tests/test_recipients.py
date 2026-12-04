@@ -231,6 +231,26 @@ class RecipientWatchTests(unittest.TestCase):
         self.assertNotIn("recipient_number", self.calls.requests[0])
         self.assertEqual(self.notice(identifier)["status"], "submitted")
 
+    def test_classifier_fallback_respects_recipient_capability_and_binding(self):
+        identifier = self.arm(ALEX, "Alex")
+        self.report(identifier)
+        self.watcher.classify = lambda evidence: None
+        self.calls.health = {"status": "configured"}
+        for _ in range(5):
+            self.watcher.tick()
+            self.clock.advance(3601)
+        notice = self.notice(identifier)
+        self.assertEqual(notice["classification_source"], "watcher_fallback")
+        self.assertEqual(notice["status"], "retry_wait")
+        self.assertEqual(notice["last_error"], "recipient_unsupported")
+        self.assertEqual(self.calls.requests, [])
+        self.calls.health = {"status": "configured", "per_request_recipients": True}
+        self.watcher.tick()
+        request, = self.calls.requests
+        self.assertEqual(request["request_id"], notice["request_id"])
+        self.assertEqual(request["recipient_number"], ALEX)
+        self.assertEqual(request["recipient_name"], "Alex")
+
 
 class CliRecipientTests(unittest.TestCase):
     def setUp(self):
